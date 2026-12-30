@@ -2,7 +2,6 @@ import os
 import re
 import base64
 from datetime import date
-from typing import List
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -11,7 +10,6 @@ from fpdf import FPDF
 
 app = FastAPI(title="SparkyScan-API")
 
-# Allow FlutterFlow (and web testing) to talk to this server
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -20,12 +18,24 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Pulls your key from Render/Railway Environment Variables
-
 
 def get_val(pattern: str, text: str) -> int:
     match = re.search(rf"{pattern}[:\s]+(\d+)", text, re.IGNORECASE)
     return int(match.group(1)) if match else 0
+
+
+def pdf_safe(text: str) -> str:
+    replacements = {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2013": "-",
+        "\u2014": "-",
+    }
+    for src, dst in replacements.items():
+        text = text.replace(src, dst)
+    return text.encode("latin-1", errors="replace").decode("latin-1")
 
 
 @app.get("/")
@@ -33,13 +43,17 @@ def health_check():
     return {"status": "Sparky Scan API is running"}
 
 
-# --- ENDPOINT 1: SCAN BLUEPRINT ---
 @app.post("/scan")
 async def scan_blueprint(file: UploadFile = File(...)):
+    api_key = os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        raise HTTPException(status_code=500, detail="OPENAI_API_KEY is not set on the server")
+
     try:
-        client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
+        client = OpenAI(api_key=api_key)
         contents = await file.read()
         base64_img = base64.b64encode(contents).decode("utf-8")
+        mime_type = file.content_type if file.content_type in {"image/jpeg", "image/png", "image/webp"} else "image/jpeg"
 
         response = client.chat.completions.create(
             model="gpt-4o",
@@ -61,7 +75,7 @@ async def scan_blueprint(file: UploadFile = File(...)):
                         {
                             "type": "image_url",
                             "image_url": {
-                                "url": f"data:image/jpeg;base64,{base64_img}",
+                                "url": f"data:{mime_type};base64,{base64_img}",
                                 "detail": "high",
                             },
                         }
@@ -70,7 +84,7 @@ async def scan_blueprint(file: UploadFile = File(...)):
             ],
         )
 
-        res_text = response.choices[0].message.content
+        res_text = response.choices[0].message.content or ""
 
         counts = {
             "Outlets": get_val("OUTLETS", res_text),
@@ -82,7 +96,6 @@ async def scan_blueprint(file: UploadFile = File(...)):
             "WaterHeater": get_val("WH", res_text),
         }
 
-        # Filter out 0 counts for display convenience, while keeping full numbers available
         non_zero_counts = {k: v for k, v in counts.items() if v > 0}
 
         return {
@@ -91,19 +104,18 @@ async def scan_blueprint(file: UploadFile = File(...)):
             "raw_response": res_text,
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Scan Error: {str(e)}")
 
 
-# --- DATA MODEL FOR PDF & MATH ---
 class EstimateRequest(BaseModel):
-    # Job & Company Info
     job_name: str = "New Estimate"
     project_notes: str = ""
     co_name: str = "Your Electric Co."
     co_contact: str = "123 Voltage Ave.\n(555) 000-0000"
 
-    # Device Quantities
     q_outlets: int = 0
     q_switches: int = 0
     q_3way: int = 0
@@ -112,12 +124,10 @@ class EstimateRequest(BaseModel):
     q_stove: int = 0
     q_wh: int = 0
 
-    # Labor
     num_workers: int = 1
     hourly_rate: float = 85.0
     min_per_device: float = 20.0
 
-    # Materials & Fees
     p_panel: float = 2500.0
     p_permit: float = 250.0
     cost_14_2: float = 160.0
@@ -131,16 +141,13 @@ class EstimateRequest(BaseModel):
     cost_outlet: float = 3.50
     cost_stove_plug: float = 25.00
 
-    # Tax & Profit
     tax_rate: float = 5.0
     markup: float = 20.0
     deposit_pct: float = 50.0
 
 
-# --- ENDPOINT 2: MATH & PDF GENERATION ---
 @app.post("/generate-pdfs")
 def generate_pdfs(req: EstimateRequest):
-    # 1. Math
     total_devices = (
         req.q_outlets + req.q_switches + req.q_3way + req.q_lights
         + req.q_smokes + req.q_stove + req.q_wh
@@ -177,17 +184,16 @@ def generate_pdfs(req: EstimateRequest):
     final_bid = base_subtotal + tax_amount + margin_val
     deposit_amt = material_total * (req.deposit_pct / 100)
 
-    # 2. Contract PDF
     contract = FPDF()
     contract.add_page()
     contract.set_font("Arial", "B", 16)
-    contract.cell(0, 10, req.co_name, ln=True)
+    contract.cell(0, 10, pdf_safe(req.co_name), ln=True)
     contract.set_font("Arial", "", 10)
-    contract.multi_cell(0, 5, req.co_contact)
+    contract.multi_cell(0, 5, pdf_safe(req.co_contact))
     contract.line(10, 30, 200, 30)
     contract.ln(10)
     contract.set_font("Arial", "B", 14)
-    contract.cell(0, 10, f"ELECTRICAL SERVICE AGREEMENT: {req.job_name.upper()}", ln=True)
+    contract.cell(0, 10, pdf_safe(f"ELECTRICAL SERVICE AGREEMENT: {req.job_name.upper()}"), ln=True)
     contract.ln(5)
     contract.set_font("Arial", "B", 11)
     contract.cell(0, 10, "INVESTMENT SUMMARY:", ln=True)
@@ -211,24 +217,23 @@ def generate_pdfs(req: EstimateRequest):
         "5. ACCESS: Customer must provide unobstructed access to panels and work areas.\n"
         "6. HIDDEN CONDITIONS: Contractor is not liable for pre-existing structural issues or unforeseen obstructions."
     )
-    contract.multi_cell(0, 5, terms)
+    contract.multi_cell(0, 5, pdf_safe(terms))
     contract.ln(15)
     contract.cell(95, 10, "Sign: ___________________________", ln=0)
-    contract.cell(95, 10, f"Sign: ___________________________ ({req.co_name})", ln=1)
+    contract.cell(95, 10, pdf_safe(f"Sign: ___________________________ ({req.co_name})"), ln=1)
     contract_bytes = contract.output(dest="S").encode("latin-1")
 
-    # 3. Shopping List PDF (skips 0-count devices)
     shop = FPDF()
     shop.add_page()
     shop.set_font("Arial", "B", 16)
-    shop.cell(0, 10, f"INTERNAL SHOPPING LIST: {req.job_name.upper()}", ln=True)
+    shop.cell(0, 10, pdf_safe(f"INTERNAL SHOPPING LIST: {req.job_name.upper()}"), ln=True)
     shop.set_font("Arial", "", 10)
     shop.cell(0, 10, f"Date generated: {date.today()}", ln=True)
     shop.line(10, 25, 200, 25)
     shop.ln(5)
     if req.project_notes:
         shop.set_font("Arial", "I", 10)
-        shop.multi_cell(0, 5, f"NOTES: {req.project_notes}")
+        shop.multi_cell(0, 5, pdf_safe(f"NOTES: {req.project_notes}"))
         shop.ln(5)
 
     device_items = [
@@ -240,7 +245,6 @@ def generate_pdfs(req: EstimateRequest):
         ("Stove Plug/Receptacle", req.q_stove),
         ("Water Heater Connection", req.q_wh),
     ]
-    # Only include items with count > 0
     device_items = [(label, qty) for label, qty in device_items if qty > 0]
 
     wire_items = [
