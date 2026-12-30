@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from openai import OpenAI
 from fpdf import FPDF
 
-app = FastAPI(title="Sparky Scan API")
+app = FastAPI(title="SparkyScan-API")
 
 # Allow FlutterFlow (and web testing) to talk to this server
 app.add_middleware(
