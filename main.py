@@ -21,7 +21,6 @@ app.add_middleware(
 )
 
 # Pulls your key from Render/Railway Environment Variables
-client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
 
 
 def get_val(pattern: str, text: str) -> int:
@@ -38,6 +37,7 @@ def health_check():
 @app.post("/scan")
 async def scan_blueprint(file: UploadFile = File(...)):
     try:
+        client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
         contents = await file.read()
         base64_img = base64.b64encode(contents).decode("utf-8")
 
